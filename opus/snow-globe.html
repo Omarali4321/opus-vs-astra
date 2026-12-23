@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Snow Globe</title>
+<style>
+  html,body{margin:0;height:100%;background:#060509;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:default}
+  #hint{position:fixed;left:0;right:0;bottom:1.5vh;text-align:center;pointer-events:none;
+    font:italic 400 17px/1.2 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;letter-spacing:.04em;
+    color:#ffe9cc;text-shadow:0 1px 12px #000,0 0 2px #000;opacity:0;transition:opacity 1.2s}
+  #hint.on{opacity:.82}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="hint">Drag the globe to shake it</div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { TexturePass } from 'three/addons/postprocessing/TexturePass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+/* ───────────────────────── helpers ───────────────────────── */
+const V3 = THREE.Vector3, TAU = Math.PI * 2;
+let seed = 20261224;
+const rnd = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const hash2 = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise2 = (x, y) => { const ix = Math.floor(x), iy = Math.floor(y); let fx = x - ix, fy = y - iy;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(hash2(ix, iy), hash2(ix + 1, iy), fx), lerp(hash2(ix, iy + 1), hash2(ix + 1, iy + 1), fx), fy); };
+const fbm2 = (x, y) => noise2(x, y) * .55 + noise2(x * 2.1 + 7, y * 2.1 + 3) * .29 + noise2(x * 4.3 + 1, y * 4.3 + 8) * .16;
+const col = (h) => new THREE.Color(h);
+const E1 = new THREE.Euler(), Q1 = new THREE.Quaternion();
+const T = (x, y, z, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) =>
+  new THREE.Matrix4().compose(new V3(x, y, z), Q1.setFromEuler(E1.set(rx, ry, rz)).clone(), new V3(sx, sy, sz));
+const mul = (...m) => m.reduce((a, b) => new THREE.Matrix4().multiplyMatrices(a, b));
+
+class Batch { // many small parts -> one instanced draw call
+  constructor(geo, mat) { this.geo = geo; this.mat = mat; this.m = []; this.c = []; }
+  add(m, c = 0xffffff) { this.m.push(m); this.c.push(c.isColor ? c : col(c)); return this; }
+  build(parent, cast = true, receive = true) {
+    if (!this.m.length) return;
+    const im = new THREE.InstancedMesh(this.geo, this.mat, this.m.length);
+    this.m.forEach((m, i) => { im.setMatrixAt(i, m); im.setColorAt(i, this.c[i]); });
+    im.castShadow = cast; im.receiveShadow = receive; im.frustumCulled = false; parent.add(im); return im;
+  }
+}
+const GLSL_NOISE = `
+float h21(vec2 p){p=fract(p*vec2(234.34,435.345));p+=dot(p,p+34.23);return fract(p.x*p.y);}
+float h31(vec3 p){p=fract(p*.1031);p+=dot(p,p.zyx+31.32);return fract((p.x+p.y)*p.z);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+ return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<5;i++){s+=a*vn(p);p=p*2.03+vec2(17.1,9.2);a*=.5;}return s;}`;
+
+/* ───────────────────────── renderer ───────────────────────── */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.setClearColor(0x000000, 0);
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+
+const scene = new THREE.Scene();        // the room: table, base, glass
+const inside = new THREE.Scene();       // the little world, in globe-local space (radius 1)
+const camera = new THREE.PerspectiveCamera(26, 1, .1, 120);
+const TABLE = -1.30;                    // table height, relative to the globe centre
+const time = { value: 0 };
+
+/* ───────────────────────── baked wood ───────────────────────── */
+function bakeWood(w, h, scale, plank, dark, light, seedV) {
+  const rt = new THREE.WebGLRenderTarget(w, h, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter,
+    colorSpace: THREE.SRGBColorSpace, depthBuffer: false });
+  rt.texture.wrapS = rt.texture.wrapT = THREE.MirroredRepeatWrapping;
+  rt.texture.anisotropy = 16;
+  const m = new THREE.ShaderMaterial({ depthTest: false, uniforms: {
+    uS: { value: new THREE.Vector2(...scale) }, uP: { value: plank }, uA: { value: col(dark) }, uB: { value: col(light) }, uSeed: { value: seedV } },
+    vertexShader: `varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,
+    fragmentShader: `varying vec2 vUv;uniform vec2 uS;uniform float uP,uSeed;uniform vec3 uA,uB;${GLSL_NOISE}
+    void main(){
+      vec2 p=vUv*uS; float id=floor(p.y/uP), fy=fract(p.y/uP);
+      vec2 q=p+vec2(h21(vec2(id,uSeed))*31.,id*7.7+uSeed);
+      float warp=fbm(q*vec2(.55,1.9));
+      float rings=.5+.5*sin((q.y*17.+warp*15.+vn(q*vec2(.8,6.))*1.6)*2.);
+      float broad=fbm(vec2(q.x*.5,q.y*4.+warp*3.));
+      float fib=fbm(vec2(q.x*4.,q.y*110.));
+      float pore=smoothstep(.60,.86,vn(vec2(q.x*11.,q.y*210.)))*smoothstep(.3,.7,vn(vec2(q.x*2.,q.y*24.)));
+      float k=.18+.34*rings*broad*1.5+.42*(fib-.3)+.25*(broad-.4);
+      vec3 c=mix(uA,uB,clamp(k,0.,1.));
+      c*=.78+.5*h21(vec2(id*3.1,uSeed+2.));
+      c*=1.-.55*pore;
+      float gap=smoothstep(0.,.011/uP,fy)*smoothstep(0.,.011/uP,1.-fy);
+      c*=mix(.12,1.,gap);
+      gl_FragColor=vec4(c,1.);
+      #include <colorspace_fragment>
+    }` });
+  const s = new THREE.Scene(); const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), m); quad.frustumCulled = false; s.add(quad);
+  renderer.setRenderTarget(rt); renderer.render(s, new THREE.Camera()); renderer.setRenderTarget(null);
+  m.dispose(); return rt.texture;
+}
+const woodTable = bakeWood(4096, 2048, [9, 4.5], .75, '#1c0d06', '#7a4320', 3.);
+const woodBase = bakeWood(2048, 512, [5.6, 1.3], 40., '#250b05', '#8a3c1a', 11.);
+
+/* ───────────────────────── the room (backdrop + reflections) ───────────────────────── */
+const uRef = { value: 0 }; // 1 only while the surroundings are captured for reflections
+const room = new THREE.Mesh(new THREE.SphereGeometry(40, 48, 32), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, uniforms: { uRef },
+  vertexShader: `varying vec3 vD;void main(){vD=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+  fragmentShader: `varying vec3 vD;uniform float uRef;${GLSL_NOISE}
+  // a soft-edged rectangle painted on the sky, returns its local coords too
+  float rect(vec3 d,vec3 c,vec2 h,float s,out vec2 p){c=normalize(c);vec3 r=normalize(cross(c,vec3(0,1,0))),u=cross(r,c);
+    float k=dot(d,c);p=vec2(0.);if(k<=0.01)return 0.;p=vec2(dot(d,r),dot(d,u))/k;vec2 q=smoothstep(h+s,h-s,abs(p));return q.x*q.y;}
+  void main(){
+    vec3 d=normalize(vD);vec2 p;
+    vec3 c=mix(vec3(.020,.012,.014),vec3(.007,.008,.018),smoothstep(-.1,.7,d.y));
+    c+=vec3(.16,.062,.018)*exp(-3.5*length((d-normalize(vec3(.42,.02,-1.)))*vec3(1.,1.2,1.)));   // fireside
+    c+=vec3(.012,.03,.085)*exp(-3.0*length(d-normalize(vec3(-.42,.16,-1.))));                    // moonlit side
+    // out-of-focus night window behind the globe
+    float w=rect(d,vec3(-.46,.17,-1.),vec2(.155,.225),.05,p);
+    float bars=smoothstep(.0,.034,abs(p.x))*smoothstep(.0,.034,abs(p.y-.03));
+    c+=w*mix(.32,1.,bars)*mix(vec3(.035,.075,.18),vec3(.07,.13,.27),smoothstep(-.2,.2,p.y));
+    // lights that only exist as reflections: a tall paned window and a warm lamp behind the camera
+    if(uRef>.5){
+    w=rect(d,vec3(-1.0,1.02,.30),vec2(.36,.50),.012,p);
+    bars=smoothstep(.016,.026,abs(p.x))*smoothstep(.016,.026,abs(abs(p.y)-.155));
+    c+=w*bars*mix(vec3(5.,7.4,11.),vec3(8.,10.5,14.),smoothstep(-.4,.4,p.y+p.x*.4));
+    w=rect(d,vec3(1.2,.46,-.62),vec2(.085,.40),.04,p); c+=w*vec3(8.,4.4,1.8);
+    w=rect(d,vec3(.35,.25,1.6),vec2(.9,.10),.10,p); c+=w*vec3(.35,.22,.14);
+    w=rect(d,vec3(-1.6,.35,-.55),vec2(.10,.55),.06,p); c+=w*vec3(1.1,1.9,3.6);
+    w=rect(d,vec3(1.5,.3,-.75),vec2(.08,.5),.06,p); c+=w*vec3(3.4,1.7,.7);}
+    c+=vec3(.05,.045,.05)*smoothstep(.75,1.,d.y);
+    gl_FragColor=vec4(c,1.);
+  }` }));
+room.renderOrder = -10; scene.add(room);
+
+{ // bokeh: strings of defocused lights and a big blurred tree on the right
+  const P = [], C = [], S = [], H = [];
+  const put = (x, y, z, s, c, k) => { P.push(x, y, z); const q = col(c); C.push(q.r * k, q.g * k, q.b * k); S.push(s); H.push(rnd()); };
+  const warm = ['#ffb45a', '#ffc77d', '#ff9a3c', '#ffd9a0'], mix = [...warm, ...warm, '#ff3a2a', '#38c96a', '#4a8dff', '#ff5a86'];
+  for (let i = 0; i < 95; i++) { const t = Math.pow(rnd(), .8), a = rnd() * TAU, r = 1.6 * (1 - t) * Math.sqrt(rr(.15, 1));
+    put(3.7 + Math.cos(a) * r, -1.0 + t * 3.5, -8.6 + Math.sin(a) * r, rr(.13, .23), mix[rnd() * mix.length | 0], rr(.25, .95)); }
+  put(3.7, 2.72, -8.6, .42, '#ffdf9c', 1.1);
+  for (let k = 0; k < 3; k++) for (let i = 0; i < 17; i++) { const t = i / 16; // garland over the window
+    put(-7.6 + t * 6.3, 2.75 - k * .15 - Math.sin(t * Math.PI * (2 + k % 2) + k) ** 2 * (.45 + k * .3) - t * .5, -9.2 - k * .4, rr(.11, .2), warm[rnd() * 4 | 0], rr(.2, .75)); }
+  for (let i = 0; i < 46; i++) { const a = rr(-1.05, 1.05), d = rr(9, 15);
+    put(Math.sin(a) * d, rr(-.9, 4.6), -Math.cos(a) * d, rr(.14, .36), mix[rnd() * mix.length | 0], rr(.05, .32)); }
+  for (let i = 0; i < 60; i++) { const a = rr(1.1, TAU - 1.1), d = rr(7, 13);               // seen only in reflections
+    put(Math.sin(a) * d, rr(-.6, 5), -Math.cos(a) * d, rr(.06, .16), warm[rnd() * 4 | 0], rr(1.5, 5)); }
+  const g = new THREE.InstancedBufferGeometry(); const q = new THREE.PlaneGeometry(2, 2); g.index = q.index; g.attributes.position = q.attributes.position;
+  g.setAttribute('aP', new THREE.InstancedBufferAttribute(new Float32Array(P), 3));
+  g.setAttribute('aC', new THREE.InstancedBufferAttribute(new Float32Array(C), 3));
+  g.setAttribute('aS', new THREE.InstancedBufferAttribute(new Float32Array(S), 1));
+  g.setAttribute('aH', new THREE.InstancedBufferAttribute(new Float32Array(H), 1));
+  const m = new THREE.Mesh(g, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uT: time, uRef },
+    vertexShader: `attribute vec3 aP,aC;attribute float aS,aH;varying vec2 vP;varying vec3 vC;uniform float uT,uRef;
+      void main(){vP=position.xy;vC=aC*(.72+.28*sin(uT*(.35+aH)+aH*40.));vec4 mv=viewMatrix*vec4(aP,1.);mv.xy+=position.xy*aS*(aP.z>-3.9?uRef:1.);gl_Position=projectionMatrix*mv;}`,
+    fragmentShader: `varying vec2 vP;varying vec3 vC;void main(){float r=length(vP);float e=smoothstep(1.,.86,r);
+      gl_FragColor=vec4(vC*e*(.5+.36*smoothstep(.45,.93,r)),1.);}` }));
+  m.frustumCulled = false; m.renderOrder = -9; scene.add(m);
+}
+
+/* ───────────────────────── glowing bulbs (shared) ───────────────────────── */
+function addBulbs(parent, list, radius, resU, glowSize, glowGain) { // list: {p:V3,c:Color,k,s}
+  const g = new THREE.InstancedBufferGeometry(); const s = new THREE.SphereGeometry(1, 12, 9);
+  g.index = s.index; g.attributes.position = s.attributes.position;
+  const n = list.length, P = new Float32Array(n * 3), C = new Float32Array(n * 3), H = new Float32Array(n), S = new Float32Array(n);
+  const B = new Float32Array(n); // halo-only entries draw no bulb
+  list.forEach((b, i) => { b.p.toArray(P, i * 3); B[i] = b.halo ? 0 : (b.s ?? 1); const k = b.k ?? 1; C.set([b.c.r * k, b.c.g * k, b.c.b * k], i * 3); H[i] = b.h ?? rnd(); S[i] = b.s ?? 1; });
+  const bulbs = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: { uT: time },
+    vertexShader: `attribute vec3 aP,aC;attribute float aH,aS;varying vec3 vC,vN;uniform float uT;
+      void main(){vC=aC*(aH<0.?1.:.62+.38*sin(uT*(1.1+aH*1.3)+aH*50.));vN=normalMatrix*position;
+      gl_Position=projectionMatrix*modelViewMatrix*vec4(aP+position*aS*${radius.toFixed(4)},1.);}`,
+    fragmentShader: `varying vec3 vC,vN;void main(){float f=max(normalize(vN).z,0.);
+      gl_FragColor=vec4(vC*(1.4+2.6*f*f)+vec3(1.,.9,.75)*pow(f,6.)*.8*max(vC.r,max(vC.g,vC.b)),1.);}` }));
+  const I = (a, k) => new THREE.InstancedBufferAttribute(a, k);
+  g.setAttribute('aP', I(P, 3)); g.setAttribute('aC', I(C, 3)); g.setAttribute('aH', I(H, 1)); g.setAttribute('aS', I(B, 1));
+  bulbs.frustumCulled = false; parent.add(bulbs);
+  const pg = new THREE.BufferGeometry(); pg.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  pg.setAttribute('aC', new THREE.BufferAttribute(C, 3)); pg.setAttribute('aH', new THREE.BufferAttribute(H, 1)); pg.setAttribute('aS', new THREE.BufferAttribute(S, 1));
+  const halo = new THREE.Points(pg, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: { uT: time, uRes: resU },
+    blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+    vertexShader: `attribute vec3 aC;attribute float aH,aS;varying vec3 vC;uniform float uT,uRes;
+      void main(){vC=aC*(aH<0.?1.:.62+.38*sin(uT*(1.1+aH*1.3)+aH*50.));vec4 mv=modelViewMatrix*vec4(position,1.);mv.z+=.02;
+      gl_Position=projectionMatrix*mv;gl_PointSize=${glowSize.toFixed(4)}*sqrt(aS)*projectionMatrix[1][1]*uRes*.5/-mv.z;}`,
+    fragmentShader: `varying vec3 vC;void main(){float r=length(gl_PointCoord-.5)*2.;float f=max(0.,1.-r);
+      gl_FragColor=vec4(vC*f*f*f*${glowGain.toFixed(3)},0.);}` }));
+  halo.frustumCulled = false; halo.renderOrder = 5; parent.add(halo);
+}
+const resMain = { value: 1000 }, resIn = { value: 1000 };
+
+/* ───────────────────────── snow material ───────────────────────── */
+const grainTex = (() => { // soft lumpy noise for bump
+  const n = 256, c = document.createElement('canvas'); c.width = c.height = n; const x = c.getContext('2d'), d = x.createImageData(n, n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const v = 255 * (fbm2(i * .09, j * .09) * .6 + hash2(i, j) * .4); d.data.set([v, v, v, 255], (j * n + i) * 4); }
+  x.putImageData(d, 0, 0); const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; })();
+const snowMat = new THREE.MeshStandardMaterial({ color: 0xe9f1ff, roughness: .86, side: THREE.DoubleSide });
+snowMat.onBeforeCompile = s => {
+  s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vOP;')
+    .replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vOP=(instanceMatrix*vec4(position,1.)).xyz;
+      #else
+        vOP=position;
+      #endif`);
+  s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying vec3 vOP;${GLSL_NOISE}`)
+    .replace('#include <opaque_fragment>', `
+      vec3 sp=vOP*150.; vec3 ci=floor(sp); float hh=h31(ci+7.); vec3 fr=fract(sp)-.5;
+      float gl=step(.955,hh)*smoothstep(.42,.08,length(fr));
+      gl*=pow(.5+.5*sin(hh*917.+dot(normalize(vViewPosition),vec3(61.,83.,47.))),10.);
+      outgoingLight+=vec3(.85,.93,1.)*gl*(.15+2.4*dot(outgoingLight,vec3(.33)));
+      #include <opaque_fragment>`);
+};
+
+/* ───────────────────────── terrain inside the globe ───────────────────────── */
+const RIN = .978, GY = -.47;
+const HX = -.27, HZ = -.07, HROT = .44, HY = GY + .045;            // house
+const TX = .335, TZ = -.04, TREE_H = .86, TREE_R = .285;            // tree
+const DX = Math.sin(HROT), DZ = Math.cos(HROT);                    // where the door faces
+const HM = T(HX, HY, HZ, 0, HROT, 0);
+const pathPt = t => { const a = .22 + t * .46; return [HX + DX * a + .07 * Math.sin(t * 3.4) , HZ + DZ * a]; };
+function ground(x, z) {
+  const r = Math.hypot(x, z);
+  let h = GY + .05 * Math.exp(-r * r * 3) + (fbm2(x * 2.7 + 5, z * 2.7 + 9) - .5) * .13 + .075 * smooth(.5, .9, r) + (noise2(x * 13, z * 13) - .5) * .008;
+  h = lerp(h, HY - .004, smooth(.40, .25, Math.hypot(x - HX, z - HZ)));
+  h += .05 * Math.exp(-((x - TX) ** 2 + (z - TZ) ** 2) / .02);
+  let d = 9; for (let i = 0; i <= 14; i++) { const p = pathPt(i / 14); d = Math.min(d, Math.hypot(x - p[0], z - p[1])); }
+  return h - .024 * smooth(.085, .03, d) + .009 * smooth(.03, .0, Math.abs(d - .095));
+}
+{
+  const SEG = 220, RING = 120, SK = 26, pos = [], uv = [], colr = [], idx = [];
+  for (let j = 0; j <= RING + SK; j++) for (let i = 0; i <= SEG; i++) {
+    const a = i / SEG * TAU, ca = Math.cos(a), sa = Math.sin(a);
+    let re = .87; for (let k = 0; k < 6; k++) re = Math.sqrt(RIN * RIN - ground(ca * re, sa * re) ** 2);
+    let x, y, z, ao = 1;
+    if (j <= RING) { const r = re * Math.pow(j / RING, .8); x = ca * r; z = sa * r; y = ground(x, z);
+      // painted contact shade under the house and tree
+      const lx = (x - HX) * DZ - (z - HZ) * DX, lz = (x - HX) * DX + (z - HZ) * DZ;
+      const dh = Math.hypot(Math.max(0, Math.abs(lx) - .22), Math.max(0, Math.abs(lz) - .19));
+      ao *= lerp(.42, 1, smooth(0, .13, dh)); ao *= lerp(.38, 1, smooth(.04, .30, Math.hypot(x - TX, z - TZ))); }
+    else { const y0 = ground(ca * re, sa * re), th0 = Math.asin(y0 / RIN), th = lerp(th0, -Math.PI / 2, (j - RING) / SK);
+      x = ca * Math.cos(th) * RIN; z = sa * Math.cos(th) * RIN; y = Math.sin(th) * RIN; }
+    pos.push(x, y, z); uv.push(x * 5, z * 5); colr.push(ao, lerp(ao, 1, .06), lerp(ao, 1, .16));
+  }
+  const W = SEG + 1;
+  for (let j = 0; j < RING + SK; j++) for (let i = 0; i < SEG; i++) { const a = j * W + i, b = a + 1, c = a + W, d = c + 1; idx.push(a, b, c, b, d, c); }
+  const g = new THREE.BufferGeometry(); g.setIndex(idx);
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colr, 3)); g.computeVertexNormals();
+  { const nn = g.attributes.normal, q = new V3(); for (let k = (RING + 1) * W; k < nn.count; k++) { q.set(pos[k * 3], 0, pos[k * 3 + 2]).normalize().multiplyScalar(.55); q.y = .85; q.normalize(); nn.setXYZ(k, q.x, q.y, q.z); } }
+  const m = snowMat.clone(); m.onBeforeCompile = snowMat.onBeforeCompile; m.vertexColors = true; m.bumpMap = grainTex; m.bumpScale = .55;
+  const mesh = new THREE.Mesh(g, m); mesh.receiveShadow = true; mesh.castShadow = false; inside.add(mesh);
+}
+
+/* ───────────────────────── small-part batches ───────────────────────── */
+const barkTex = (() => { const c = document.createElement('canvas'); c.width = 128; c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#b9b9b9'; x.fillRect(0, 0, 128, 256);
+  for (let i = 0; i < 900; i++) { const v = 90 + rnd() * 165 | 0; x.strokeStyle = `rgba(${v},${v},${v},.5)`; x.lineWidth = rr(.5, 2); const a = rnd() * 128, b = rnd() * 256;
+    x.beginPath(); x.moveTo(a, b); x.quadraticCurveTo(a + rr(-3, 3), b + 25, a + rr(-3, 3), b + rr(20, 90)); x.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; return t; })();
+const matLog = new THREE.MeshStandardMaterial({ map: barkTex, bumpMap: barkTex, bumpScale: .6, roughness: .82 });
+const matBox = new THREE.MeshStandardMaterial({ roughness: .7 });
+const matStone = new THREE.MeshStandardMaterial({ roughness: .92, bumpMap: grainTex, bumpScale: .8 });
+const matShiny = new THREE.MeshStandardMaterial({ roughness: .16, metalness: .92, envMapIntensity: .85 });
+const gBox = new THREE.BoxGeometry(1, 1, 1), gCyl = new THREE.CylinderGeometry(1, 1, 1, 14), gSph = new THREE.SphereGeometry(1, 20, 14);
+const lump = new THREE.SphereGeometry(1, 18, 12); // slightly irregular snow lump
+{ const p = lump.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+  const k = 1 + .12 * Math.sin(x * 3.1 + 1) * Math.cos(z * 3.7) + .06 * Math.sin(y * 5 + x * 4); p.setXYZ(i, x * k, y * k, z * k); } lump.computeVertexNormals(); }
+const logs = new Batch(gCyl, matLog), boxes = new Batch(gBox, matBox), stones = new Batch(lump, matStone), balls = new Batch(gSph, matShiny),
+  matte = new Batch(gSph, matBox), rods = new Batch(gCyl, matBox), snowL = new Batch(lump, snowMat), cones = new Batch(new THREE.ConeGeometry(1, 1, 14), matBox),
+  ice = new Batch(new THREE.ConeGeometry(1, 1, 7).rotateX(Math.PI).translate(0, -.5, 0), new THREE.MeshStandardMaterial({ color: 0xcfe6ff, roughness: .08, metalness: .1, envMapIntensity: .7, emissive: 0x24384f }));
+const starMat = new THREE.MeshStandardMaterial({ color: 0xffc24a, metalness: .55, roughness: .25, emissive: 0xffa52e, emissiveIntensity: 1.55, envMapIntensity: .5 });
+const bulbsIn = [];
+
+/* ───────────────────────── evergreen needles ───────────────────────── */
+const gNeedle = new THREE.BufferGeometry(); // one tapered blade; at this size it reads as a round needle
+gNeedle.setAttribute('position', new THREE.Float32BufferAttribute([-1.25, 0, 0, 1.25, 0, 0, 0, 1, .4], 3));
+gNeedle.setAttribute('normal', new THREE.Float32BufferAttribute([-.75, 0, .66, .75, 0, .66, 0, .5, .86], 3));
+const UP = new V3(0, 1, 0), _q = new THREE.Quaternion(), _r = new THREE.Quaternion(), _s = new V3(), _m = new THREE.Matrix4();
+class Needles {
+  constructor() { this.M = []; this.C = []; }
+  one(p, dir, len, wid, c) { _q.setFromUnitVectors(UP, dir).multiply(_r.setFromAxisAngle(UP, rnd() * TAU)); _m.compose(p, _q, _s.set(wid, len, wid)); this.M.push(..._m.elements); this.C.push(c.r, c.g, c.b); }
+  // needles all round a twig running a -> b
+  twig(a, b, len, wid, step, colour) {
+    const ax = b.clone().sub(a), L = ax.length(); if (L < 1e-5) return; ax.divideScalar(L);
+    const u = new V3(0, 1, 0).cross(ax); if (u.lengthSq() < 1e-4) u.set(1, 0, 0); u.normalize(); const v = ax.clone().cross(u);
+    const p = new V3(), d = new V3();
+    for (let s = 0; s < L; s += step) for (let k = 0; k < 2; k++) {
+      const an = rnd() * TAU, tip = s / L; p.copy(a).addScaledVector(ax, s);
+      d.copy(ax).multiplyScalar(lerp(.62, 1.1, tip)).addScaledVector(u, Math.cos(an) * .8).addScaledVector(v, Math.sin(an) * .8).normalize();
+      this.one(p, d, len * rr(.75, 1.15), wid, colour(p, d));
+    }
+  }
+  build(parent) {
+    const n = this.M.length / 16, mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide }), im = new THREE.InstancedMesh(gNeedle, mat, n);
+    mat.onBeforeCompile = s => { // shade by the way the needle points, so branches look round and full
+      s.vertexShader = s.vertexShader.replace('#include <defaultnormal_vertex>', '#include <defaultnormal_vertex>\ntransformedNormal=normalMatrix*normalize(normalize(instanceMatrix[1].xyz)+vec3(0.,.55,.0)+normalize(instanceMatrix[0].xyz)*normal.x*.35);');
+      s.fragmentShader = s.fragmentShader.replace('#include <normal_fragment_begin>', 'float faceDirection=1.;vec3 normal=normalize(vNormal);vec3 nonPerturbedNormal=normal;');
+    };
+    im.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(this.M), 16);
+    im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(this.C), 3);
+    im.castShadow = true; im.frustumCulled = false; parent.add(im); return im; // shade is baked into the colours
+  }
+}
+const needIn = new Needles();
+function fir(x, z, h, R, nBr, step, snowy, hue) {
+  const y0 = ground(x, z) - .012; const c = new THREE.Color();
+  logs.add(T(x, y0 + h * .46, z, 0, 0, 0, .016 * h / .86, h * .92, .016 * h / .86), 0x4a2f1c);
+  const prof = t => R * Math.pow(1 - t, .88) + .012;
+  const colour = (p, d) => {
+    const rad = Math.hypot(p.x - x, p.z - z), lit = .80 + .26 * (-(p.x - x) * .44 + (p.z - z) * .9) / (rad + .01), t = clamp((p.y - y0) / h, 0, 1), k = clamp(rad / (prof(t) + .001), 0, 1.15);
+    const top = d.y > -.05 && noise2(p.x * 34 + 9, p.z * 34 + p.y * 21) > 1 - snowy * (.35 + .75 * k);
+    if (top) { const w = rr(.72, .95) * lit; return c.setRGB(w * .86, w * .93, w); }
+    c.setHSL(hue + rr(-.02, .03), rr(.42, .6), rr(.13, .28)); return c.multiplyScalar(lerp(.16, 1.15, k * k) * lit);
+  };
+  const a = new V3(), b = new V3(), mid = new V3();
+  for (let i = 0; i < nBr; i++) {
+    const t = lerp(.07, .975, Math.pow((i + .5) / nBr, 1.18)), an = i * 2.39996 + rr(-.25, .25), L = prof(t) * rr(.82, 1.12);
+    const rise = lerp(-.34, .75, Math.pow(t, 1.5)), y = y0 + h * t;
+    const dir = new V3(Math.cos(an), 0, Math.sin(an)), side = new V3(-dir.z, 0, dir.x), pts = [];
+    for (let k = 0; k <= 5; k++) { const s = k / 5; pts.push(new V3(x + dir.x * L * s, y + L * (rise * s + .20 * s * s), z + dir.z * L * s)); }
+    const nl = .023 * lerp(1, .8, t) * (h > .7 ? 1 : 1.12), nw = h > .7 ? .0021 : .0034;
+    for (let k = 0; k < 5; k++) needIn.twig(pts[k], pts[k + 1], nl, nw, step, colour);
+    const nt = Math.max(2, Math.round(L / .032));
+    for (let k = 1; k <= nt; k++) { const s = lerp(.18, .92, k / nt), f = s * 5, j = Math.min(4, f | 0); a.lerpVectors(pts[j], pts[j + 1], f - j);
+      for (const sg of [-1, 1]) { const tl = L * .42 * (1.08 - s) * rr(.8, 1.2) + .008;
+        b.copy(a).addScaledVector(dir, tl * .72).addScaledVector(side, sg * tl * .72); b.y += tl * (rise * .7 + .05); needIn.twig(a, b, nl * .92, nw, step * 1.15, colour); } }
+    for (let q = 0; q < 2; q++) if (rnd() < .42 && t < .95) { const s = rr(.5, .9), f = s * 5, j = Math.min(4, f | 0); mid.lerpVectors(pts[j], pts[j + 1], f - j);
+      const w = (L * rr(.10, .2) + .006) * .72; snowL.add(T(mid.x, mid.y + .007, mid.z, 0, -an, Math.atan(rise + .4 * s), w * 1.5, .0075 + w * .16, w)); }
+  }
+  return { y0, prof };
+}
+
+/* ───────────────────────── log cabin ───────────────────────── */
+const W = .46, D = .40, WH = .20, RISE = .205, OVER = .05, EAVX = W / 2 + OVER, EAVY = WH - OVER * RISE / (W / 2), RIDGE = WH + RISE;
+const h_ = (b, m, c) => b.add(mul(HM, m), c);
+const logCol = () => col('#ffffff').setHSL(.062 + rr(-.012, .012), rr(.42, .55), rr(.30, .42));
+{
+  const LR = .0140, SP = .0238;
+  const front = [{ a: -.187, b: -.093, y0: .068, y1: .160 }, { a: .093, b: .187, y0: .068, y1: .160 }, { a: -.048, b: .048, y0: 0, y1: .163 }, { a: -.031, b: .031, y0: .252, y1: .316 }];
+  const back = [], sideO = [{ a: -.055, b: .055, y0: .068, y1: .160 }];
+  const cut = (a0, a1, y, open) => { let s = [[a0, a1]]; for (const o of open) if (y > o.y0 - LR * .5 && y < o.y1 + LR * .5)
+    s = s.flatMap(([p, q]) => (o.b <= p || o.a >= q) ? [[p, q]] : [[p, o.a], [o.b, q]].filter(([m, n]) => n - m > .004)); return s; };
+  for (let r = 0; ; r++) { const y = .008 + r * SP; if (y > RIDGE - .03) break;
+    const half = y < WH ? W / 2 + .026 : (W / 2) * (1 - (y - WH) / RISE) + .004;
+    for (const [z, op] of [[D / 2, front], [-D / 2, back]]) for (const [a, b] of cut(-half, half, y, op)) {
+      const c = logCol(); h_(logs, mul(T((a + b) / 2, y, z, 0, 0, Math.PI / 2), T(0, 0, 0, 0, rnd() * TAU, 0, LR, b - a, LR)), c);
+      if (y < WH) for (const e of [a, b]) if (Math.abs(e) > W / 2) h_(rods, T(e, y, z, 0, 0, Math.PI / 2, LR * .82, .0022, LR * .82), 0xb98a55); }
+    const y2 = y + SP * .5; if (y2 < WH + .004) for (const x of [-W / 2, W / 2]) for (const [a, b] of cut(-D / 2 - .026, D / 2 + .026, y2, sideO)) {
+      const c = logCol(); h_(logs, mul(T(x, y2, (a + b) / 2, Math.PI / 2, 0, 0), T(0, 0, 0, 0, rnd() * TAU, 0, LR, b - a, LR)), c);
+      for (const e of [a, b]) if (Math.abs(e) > D / 2) h_(rods, T(x, y2, e, Math.PI / 2, 0, 0, LR * .82, .0022, LR * .82), 0xb98a55); }
+  }
+  // inner walls behind the logs, with real window holes
+  const liner = new THREE.MeshStandardMaterial({ color: 0x5a3820, roughness: .9, side: THREE.DoubleSide });
+  const hole = (o) => { const p = new THREE.Path(); p.moveTo(o.a, o.y0); p.lineTo(o.b, o.y0); p.lineTo(o.b, o.y1); p.lineTo(o.a, o.y1); p.closePath(); return p; };
+  const put = (shape, m) => { const g = new THREE.ExtrudeGeometry(shape, { depth: .006, bevelEnabled: false }); const me = new THREE.Mesh(g, liner); me.applyMatrix4(mul(HM, m)); me.castShadow = true; me.receiveShadow = true; inside.add(me); };
+  const gable = () => { const s = new THREE.Shape(); s.moveTo(-W / 2, -.03); s.lineTo(W / 2, -.03); s.lineTo(W / 2, WH); s.lineTo(0, RIDGE - .004); s.lineTo(-W / 2, WH); s.closePath(); return s; };
+  const f = gable(); front.filter(o => o.y0 > 0).forEach(o => f.holes.push(hole(o))); put(f, T(0, 0, D / 2 - .006)); put(gable(), T(0, 0, -D / 2));
+  for (const x of [-W / 2, W / 2 - .006]) { const s = new THREE.Shape(); s.moveTo(-D / 2, -.03); s.lineTo(D / 2, -.03); s.lineTo(D / 2, WH); s.lineTo(-D / 2, WH); s.closePath(); sideO.forEach(o => s.holes.push(hole(o))); put(s, T(x, 0, 0, 0, Math.PI / 2, 0)); }
+
+  // window glass: a bright warm room behind curtains
+  const paneTex = (() => { const c = document.createElement('canvas'); c.width = 256; c.height = 256; const x = c.getContext('2d');
+    let g = x.createRadialGradient(128, 120, 10, 128, 130, 175); g.addColorStop(0, '#fff0c4'); g.addColorStop(.45, '#ffcf7a'); g.addColorStop(1, '#ee7a22'); x.fillStyle = g; x.fillRect(0, 0, 256, 256);
+    x.fillStyle = 'rgba(120,45,8,.55)'; x.beginPath(); x.moveTo(128, 118); x.lineTo(92, 214); x.lineTo(164, 214); x.fill(); x.fillRect(60, 214, 136, 42); // little tree on a table
+    for (const [a, b, r] of [[118, 180, 4], [136, 168, 4], [128, 148, 4], [146, 196, 4], [108, 202, 4], [128, 116, 7]]) { x.fillStyle = '#fff6d8'; x.beginPath(); x.arc(a, b, r, 0, 7); x.fill(); }
+    for (const s of [0, 1]) { x.save(); if (s) { x.translate(256, 0); x.scale(-1, 1); } g = x.createLinearGradient(0, 0, 84, 0);
+      for (let i = 0; i <= 8; i++) g.addColorStop(i / 8, i % 2 ? '#ffb765' : '#d9641c'); x.fillStyle = g; x.beginPath(); x.moveTo(0, 0); x.lineTo(112, 0); x.quadraticCurveTo(92, 130, 34, 170); x.lineTo(40, 256); x.lineTo(0, 256); x.fill(); x.restore(); }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t; })();
+  const paneMat = new THREE.MeshBasicMaterial({ map: paneTex }); paneMat.color.setRGB(2.5, 2.0, 1.45);
+  const WHITE = 0xe9dfcf, GREEN = 0x1f4a33;
+  const win = (m, w, h, shutters) => {
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), paneMat); p.applyMatrix4(mul(HM, m, T(0, 0, .004))); inside.add(p);
+    const t = .0095, b = (x, y, sx, sy, sz = .012, z = .016, c = WHITE) => h_(boxes, mul(m, T(x, y, z, 0, 0, 0, sx, sy, sz)), c);
+    b(-w / 2, 0, t, h + t); b(w / 2, 0, t, h + t); b(0, h / 2, w + t, t); b(0, 0, .0045, h, .007); b(0, h * .08, w, .0045, .007);
+    b(0, -h / 2 - .002, w + .026, .010, .026, .018);
+    h_(snowL, mul(m, T(0, -h / 2 + .007, .020, 0, 0, 0, w * .56, .0085, .0125)), 0xffffff);
+    h_(snowL, mul(m, T(0, h / 2 + .008, .017, 0, 0, 0, w * .56, .006, .008)), 0xffffff);
+    if (shutters) for (const s of [-1, 1]) { const x = s * (w / 2 + .021); b(x, 0, .028, h + .012, .007, .017, GREEN);
+      for (let k = -3; k <= 3; k++) b(x, k * h / 7.5, .021, .0052, .010, .018, 0x2c6045); }
+  };
+  win(T(-.14, .114, D / 2), .088, .086, true); win(T(.14, .114, D / 2), .088, .086, true); win(T(0, .284, D / 2), .058, .058, false);
+  for (const s of [-1, 1]) win(T(s * W / 2, .114, 0, 0, s * Math.PI / 2, 0), .104, .086, true);
+
+  // door, wreath, awning, lantern
+  const dz = D / 2 + .008;
+  for (let k = 0; k < 5; k++) h_(boxes, T(-.034 + k * .017, .078, dz, 0, 0, 0, .0162, .152, .010), col('#a3201c').multiplyScalar(rr(.8, 1.1)));
+  for (const s of [-1, 1]) h_(boxes, T(s * .049, .080, dz + .002, 0, 0, 0, .012, .166, .020), WHITE);
+  h_(boxes, T(0, .160, dz + .002, 0, 0, 0, .110, .012, .022), WHITE);
+  for (const y of [.03, .128]) h_(boxes, T(0, y, dz + .006, 0, 0, 0, .080, .007, .003), 0x2b2320);
+  h_(balls, T(.030, .072, dz + .010, 0, 0, 0, .0048, .0048, .0048), 0xffc860);
+  h_(boxes, T(0, -.004, dz + .034, 0, 0, 0, .13, .018, .07), 0x6d5a4b); h_(snowL, T(-.042, .007, dz + .046, 0, 0, 0, .026, .006, .022), 0xffffff);
+  const wc = new V3(0, .100, dz + .010).applyMatrix4(HM), wr = .0215, g1 = new THREE.Color();
+  for (let k = 0; k < 26; k++) { const a = k / 26 * TAU, a2 = a + .3, P = (t) => new V3(Math.cos(t) * wr, .100 + Math.sin(t) * wr, dz + .011).applyMatrix4(HM);
+    needIn.twig(P(a), P(a2), .0115, .0013, .0016, () => g1.setHSL(.36 + rr(-.02, .02), .55, rr(.1, .22)));
+    if (k % 5 == 0) { const p = P(a); balls.add(T(p.x + DX * .007, p.y, p.z + DZ * .007, 0, 0, 0, .0036, .0036, .0036), 0xd31a1a); } }
+  h_(matte, T(-.006, .0785, dz + .020, 0, 0, .5, .0072, .0045, .003), 0xd3181c); h_(matte, T(.006, .0785, dz + .020, 0, 0, -.5, .0072, .0045, .003), 0xd3181c);
+  h_(boxes, T(0, .189, dz + .030, .42, 0, 0, .142, .008, .078), 0x3a2417);
+  h_(snowL, T(0, .197, dz + .031, .42, 0, 0, .076, .012, .042), 0xffffff);
+  for (const s of [-1, 1]) h_(boxes, T(s * .060, .164, dz + .024, -.75, 0, 0, .007, .007, .058), 0x3a2417);
+  for (let k = -5; k <= 5; k++) bulbsIn.push({ p: new V3(k * .0135, .172 - .003 * Math.cos(k * 1.5), dz + .068).applyMatrix4(HM), c: col('#ffb65c'), k: 1.1, s: .72 });
+
+  // roof boards
+  const sl = Math.hypot(EAVX, RIDGE - EAVY), th = Math.atan2(RIDGE - EAVY, EAVX), LEN = D + .11;
+  for (const s of [-1, 1]) { h_(boxes, T(s * EAVX / 2, (RIDGE + EAVY) / 2 + .004, 0, 0, 0, -s * th, sl + .004, .014, LEN), 0x3b2618);
+    for (const z of [-1, 1]) h_(boxes, T(s * EAVX / 2, (RIDGE + EAVY) / 2 - .003, z * LEN / 2, 0, 0, -s * th, sl + .008, .026, .010), 0x7a4a28); }
+  // thick rounded snow blanket
+  const nu = 72, nv = 96, pos = [], idx = [], nx = Math.sin(th), ny = Math.cos(th);
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) {
+    const a = Math.sin((i / nu - .5) * Math.PI), b = Math.sin((j / nv - .5) * Math.PI), ab = Math.sqrt(b * b + .0035) - .05;
+    const e = Math.pow(Math.max(0, 1 - Math.abs(a) ** 9), .42) * Math.pow(Math.max(0, 1 - Math.abs(b) ** 11), .42);
+    const n = fbm2(a * 3 + 4, b * 3.2 + 2), t = .040 * e * (.70 + .80 * n), sg = clamp(b * 5, -1, 1);
+    const wob = 1 + .035 * Math.sin(a * 11 + (b > 0 ? 2 : 0)) * smooth(.75, 1, Math.abs(b));
+    const X = b * (EAVX + .012) * wob, Y = RIDGE + .024 - ab * (RIDGE - EAVY) * wob - .008 * smooth(.88, 1, Math.abs(b)) * (1 + noise2(a * 9, b * 2));
+    pos.push(X + nx * sg * t, Y + ny * t, a * (LEN / 2 + .010) * (1 + .012 * Math.sin(b * 14)));
+  }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const p = j * (nu + 1) + i; idx.push(p, p + 1, p + nu + 1, p + 1, p + nu + 2, p + nu + 1); }
+  const g = new THREE.BufferGeometry(); g.setIndex(idx); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.computeVertexNormals(); g.applyMatrix4(HM);
+  const rs = new THREE.Mesh(g, snowMat); rs.castShadow = rs.receiveShadow = true; inside.add(rs);
+  // icicles + fairy lights along the eaves and gable
+  for (const s of [-1, 1]) for (let k = 0; k < 30; k++) { const z = rr(-.5, .5) * LEN, l = rr(.010, .042) * (rnd() < .35 ? 1.2 : .7); h_(ice, T(s * (EAVX + .006), EAVY + .006, z, 0, 0, 0, .0036, l, .0036), 0xffffff); }
+  const fc = ['#ffb14f', '#ff4030', '#ffb14f', '#44d977', '#ffb14f', '#5a95ff'];
+  for (const s of [-1, 1]) for (let k = 0; k <= 13; k++) { const t = k / 13; if (s > 0 && !k) continue;
+    bulbsIn.push({ p: new V3(s * t * (EAVX - .004), RIDGE - .010 - t * (RIDGE - EAVY) - .010 * Math.abs(Math.sin(t * 13 * Math.PI / 2)), LEN / 2 + .010).applyMatrix4(HM), c: col(fc[(k + (s > 0 ? 3 : 0)) % 6]), k: 1.15, s: .82 }); }
+  for (let k = 0; k <= 14; k++) bulbsIn.push({ p: new V3(-EAVX - .004, EAVY - .006 - .008 * (k % 2), (k / 14 - .5) * LEN).applyMatrix4(HM), c: col(fc[k % 6]), k: 1.1, s: .8 });
+
+  // stone chimney
+  const cx = .115, cz = -.085, g0 = ['#7d7671', '#948b83', '#6a6462', '#a0958a', '#857468'];
+  for (let r = 0; r < 14; r++) for (let k = 0; k < 8; k++) { const a = (k + (r % 2) * .5) / 8 * TAU, q = Math.max(Math.abs(Math.cos(a)), Math.abs(Math.sin(a)));
+    h_(stones, T(cx + Math.cos(a) / q * .029, .27 + r * .0165, cz + Math.sin(a) / q * .029, rr(-.15, .15), rr(-.3, .3), rr(-.15, .15), rr(.013, .0165), .0098, rr(.013, .0165)), col(g0[rnd() * 5 | 0]).multiplyScalar(rr(.6, .9))); }
+  h_(boxes, T(cx, .38, cz, 0, 0, 0, .056, .22, .056), 0x3a3634); h_(boxes, T(cx, .502, cz, 0, 0, 0, .092, .012, .092), 0x5a524d);
+  h_(snowL, T(cx, .511, cz, 0, .3, 0, .050, .017, .050), 0xffffff);
+  // foundation stones
+  for (let k = 0; k < 64; k++) { const t = k / 64 * 4, s = t | 0, f = t - s - .5; const p = s == 0 ? [f * W, D / 2] : s == 1 ? [W / 2, f * D] : s == 2 ? [f * W, -D / 2] : [-W / 2, f * D];
+    if (s == 0 && Math.abs(p[0]) < .06) continue; h_(stones, T(p[0] * 1.045, .0, p[1] * 1.05, 0, rnd() * 3, 0, .017, .013, .014), col('#7b736d').multiplyScalar(rr(.6, 1))); }
+}
+const lamp = (m, c, i) => { const l = new THREE.PointLight(c, i, 0, 2); l.position.setFromMatrixPosition(m); inside.add(l); };
+for (const s of [-1, 1]) lamp(mul(HM, T(s * .125, .110, D / 2 + .088)), 0xff9238, .078); // light spilling from the windows
+lamp(mul(HM, T(-W / 2 - .085, .100, 0)), 0xff9238, .060);
+
+/* ───────────────────────── Christmas tree + forest ───────────────────────── */
+const tree = fir(TX, TZ, TREE_H, TREE_R, 190, .0068, .27, .385);
+for (const [x, z, h, r] of [[-.60, -.36, .50, .15], [-.33, -.60, .60, .17], [-.02, -.60, .50, .15], [.16, -.70, .40, .13], [.62, -.42, .52, .155], [.42, -.62, .60, .17], [-.75, -.08, .34, .11], [.77, .02, .30, .10]])
+  fir(x, z, h, r, Math.round(h * 200), .0135, .46, .40);
+{
+  const pal = ['#ffb347', '#ffb347', '#ff3324', '#3fe07a', '#4a90ff', '#ffb347', '#ff5fa0'];
+  const { y0, prof } = tree, TURN = 7.5, N = 150;
+  for (let i = 0; i < N; i++) { const u = i / (N - 1), t = lerp(.085, .95, 1 - Math.sqrt(1 - u * .985)), a = t * TURN * TAU, r = prof(t) * .97;
+    bulbsIn.push({ p: new V3(TX + Math.cos(a) * r, y0 + TREE_H * t + r * lerp(-.12, .55, t * t), TZ + Math.sin(a) * r), c: col(pal[i % 7]), k: 1.35, s: .92 }); }
+  const oc = [0xd3122a, 0xffb53a, 0xd9e2ee, 0xc01024, 0xffc24d, 0x1c63c8];
+  for (let i = 0; i < 62; i++) { const t = lerp(.09, .86, Math.pow((i + .5) / 62, 1.25)), a = i * 2.39996 + 1, r = prof(t) * rr(.92, 1.02), s = lerp(.0195, .0115, t) * rr(.85, 1.1);
+    balls.add(T(TX + Math.cos(a) * r, y0 + TREE_H * t + r * lerp(-.26, .4, t * t) - s, TZ + Math.sin(a) * r, 0, 0, 0, s, s, s), oc[i % 6]); }
+  // star
+  const v = [], c1 = new V3(0, 0, .016), c2 = new V3(0, 0, -.016), R = i => { const a = i / 10 * TAU + Math.PI / 2, r = i % 2 ? .0225 : .054; return new V3(Math.cos(a) * r, Math.sin(a) * r, 0); };
+  for (let i = 0; i < 10; i++) for (const [a, b, c] of [[c1, R(i), R(i + 1)], [c2, R(i + 1), R(i)]]) v.push(...a.toArray(), ...b.toArray(), ...c.toArray());
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3)); g.computeVertexNormals();
+  const star = new THREE.Mesh(g, starMat);
+  star.position.set(TX, y0 + TREE_H + .035, TZ); star.rotation.y = -.1; inside.add(star);
+  bulbsIn.push({ p: star.position.clone(), c: col('#ffc060'), k: .8, s: .5, h: -1 }, { p: star.position.clone().add(new V3(0, 0, .03)), c: col('#ffc060'), k: .55, s: 9, h: -1, halo: 1 });
+  lamp(T(TX - .06, y0 + .17, TZ + .33), 0xff9a50, .070);
+  // presents
+  for (const [x, z, s, h, ry, c, rc] of [[-.13, .17, .062, .050, .3, 0xb3161f, 0xffd27a], [-.045, .225, .050, .036, -.35, 0x1f5fa8, 0xf4f4f4], [.055, .195, .068, .042, .15, 0x1f7a45, 0xe8303a], [-.075, .125, .045, .078, .8, 0xe9dcc3, 0xc01e2a], [.135, .155, .045, .055, -.6, 0xc88a2a, 0x8a1020]]) {
+    const X = TX + x, Z = TZ + z, y = ground(X, Z) - .004, m = T(X, y, Z, 0, ry, 0);
+    boxes.add(mul(m, T(0, h / 2, 0, 0, 0, 0, s, h, s)), c); boxes.add(mul(m, T(0, h / 2, 0, 0, 0, 0, s * 1.03, h * 1.02, s * .17)), rc); boxes.add(mul(m, T(0, h / 2, 0, 0, 0, 0, s * .17, h * 1.02, s * 1.03)), rc);
+    for (const q of [-1, 1]) matte.add(mul(m, T(q * s * .15, h + .007, 0, 0, 0, q * .5, s * .19, .006, .007)), rc); }
+}
+
+/* ───────────────────────── snowman, path, lamp post, fence ───────────────────────── */
+{
+  const X = .165, Z = .455, y = ground(X, Z) - .008, M = T(X, y, Z, 0, -.18, 0, .92, .92, .92), a = (b, m, c) => b.add(mul(M, m), c);
+  a(snowL, T(0, .046, 0, 0, 0, 0, .056, .051, .056)); a(snowL, T(0, .117, 0, 0, 1, 0, .041, .038, .041)); a(snowL, T(0, .172, 0, 0, 2, 0, .0295, .029, .0295));
+  for (const s of [-1, 1]) { a(matte, T(s * .0105, .180, .0272, 0, 0, 0, .0040, .0044, .003), 0x0b0a0c); a(rods, T(s * .062, .132, .004, 0, 0, s * -1.05, .0026, .066, .0026), 0x3c2616);
+    a(rods, T(s * .090, .153, .004, 0, 0, s * -.35, .0018, .022, .0018), 0x3c2616); }
+  a(cones, T(0, .1715, .042, Math.PI / 2, 0, 0, .0056, .032, .0056), 0xf07818);
+  for (let k = -2; k <= 2; k++) a(matte, T(k * .0052, .1605 + k * k * .0010, .0272, 0, 0, 0, .0019, .0019, .0016), 0x0b0a0c);
+  for (let k = 0; k < 3; k++) a(matte, T(0, .099 + k * .0145, .0405 - Math.abs(k - 1) * .0016, 0, 0, 0, .0036, .0036, .0025), 0x0b0a0c);
+  const sc = new THREE.Mesh(new THREE.TorusGeometry(.0275, .0085, 10, 30), new THREE.MeshStandardMaterial({ color: 0xc31b22, roughness: .9 })); sc.applyMatrix4(mul(M, T(0, .1475, 0, Math.PI / 2 + .06, 0, 0, 1, 1, .85))); sc.castShadow = true; inside.add(sc);
+  a(boxes, T(.0185, .126, .0335, -.18, .2, .16, .015, .042, .006), 0xc31b22); a(boxes, T(.0215, .1085, .0385, -.18, .2, .16, .0155, .005, .0066), 0xf3e6d2);
+  a(rods, T(0, .1965, 0, .06, 0, -.10, .034, .004, .034), 0x17151a); a(rods, T(.0023, .2145, .001, .06, 0, -.10, .0215, .036, .0215), 0x17151a); a(rods, T(.0008, .2025, 0, .06, 0, -.10, .0220, .0075, .0220), 0xc31b22);
+  // stepping stones
+  for (let i = 0; i < 7; i++) { const p = pathPt(.02 + i / 6.6), yy = ground(p[0], p[1]); stones.add(T(p[0] + rr(-.008, .008), yy - .003, p[1], rr(-.05, .05), rnd() * 3, 0, rr(.036, .046), .010, rr(.027, .034)), col('#8d8580').multiplyScalar(rr(.62, .9))); }
+  // lamp post (casts no shadow: it would land on the roof as a dark smudge)
+  const lr = new Batch(gCyl, matBox), lc = new Batch(cones.geo, matBox), ls = new Batch(lump, snowMat);
+  const lx = -.50, lz = .37, ly = ground(lx, lz), dk = 0x15171b;
+  lr.add(T(lx, ly + .15, lz, 0, 0, 0, .0062, .31, .0062), dk); lr.add(T(lx, ly + .012, lz, 0, 0, 0, .015, .035, .015), dk); lr.add(T(lx, ly + .05, lz, 0, 0, 0, .0095, .05, .0095), dk);
+  lr.add(T(lx, ly + .302, lz, 0, 0, 0, .0205, .006, .0205), dk); for (let k = 0; k < 4; k++) { const q = k / 4 * TAU + .4; lr.add(T(lx + Math.cos(q) * .0175, ly + .330, lz + Math.sin(q) * .0175, 0, 0, 0, .0017, .052, .0017), dk); }
+  lc.add(T(lx, ly + .368, lz, 0, 0, 0, .029, .026, .029), dk); ls.add(T(lx, ly + .374, lz, 0, 0, 0, .021, .012, .021));
+  lr.add(T(lx, ly + .27, lz, 0, 0, Math.PI / 2, .0026, .072, .0026), dk);
+  bulbsIn.push({ p: new V3(lx, ly + .330, lz), c: col('#ffb255'), k: .95, s: 1.75, h: -1 }, { p: new V3(lx, ly + .330, lz), c: col('#ff9e42'), k: .5, s: 13, h: -1, halo: 1 });
+  lamp(T(lx, ly + .33, lz), 0xffa24a, .085);
+  for (const b of [lr, lc, ls]) b.build(inside, false);
+  // red bow on the post
+  for (const s of [-1, 1]) matte.add(T(lx + s * .011, ly + .262, lz + .008, 0, 0, s * .45, .012, .0065, .004), 0xc81a20);
+  // picket fence
+  const fence = (a0, a1, R) => { const n = Math.round((a1 - a0) * R / .030); let prev;
+    for (let i = 0; i <= n; i++) { const an = lerp(a0, a1, i / n), x = Math.sin(an) * R, z = Math.cos(an) * R, yy = ground(x, z), h = .078 + (i % 2) * .006;
+      boxes.add(T(x, yy + h / 2 - .008, z, 0, an, 0, .0145, h, .0065), 0xcdbfae); snowL.add(T(x, yy + h - .006, z, 0, an, 0, .0095, .0062, .0068));
+      if (prev) for (const q of [.022, .052]) { const mx = (x + prev[0]) / 2, mz = (z + prev[2]) / 2; boxes.add(T(mx - Math.sin(an) * .005, (yy + prev[1]) / 2 + q, mz - Math.cos(an) * .005, 0, Math.atan2(-(z - prev[2]), x - prev[0]), Math.atan2(yy - prev[1], .030), .032, .0075, .0045), 0xb8a996); }
+      prev = [x, yy, z]; } };
+  fence(-1.62, -.98, .70); fence(.62, 1.28, .70);
+}
+logs.build(inside); boxes.build(inside); stones.build(inside); balls.build(inside); matte.build(inside); rods.build(inside); snowL.build(inside); cones.build(inside); ice.build(inside, false);
+needIn.build(inside); addBulbs(inside, bulbsIn, .0078, resIn, .085, .62);
+
+/* inside lighting: moonlight, sky bounce */
+inside.add(new THREE.HemisphereLight(0x5c79b8, 0x3a3040, 1.0));
+const moon = new THREE.DirectionalLight(0xb4cbff, 1.75); moon.position.set(-.75, 1.6, 2.0); moon.castShadow = true;
+{ const c = moon.shadow.camera; c.left = c.bottom = -1.05; c.right = c.top = 1.05; c.near = .5; c.far = 4.5; moon.shadow.mapSize.set(2048, 2048); moon.shadow.bias = -.0006; moon.shadow.normalBias = .004; moon.shadow.autoUpdate = false; moon.shadow.needsUpdate = true; }
+inside.add(moon);
+
+/* ───────────────────────── table, base, decorations ───────────────────────── */
+const uG = { value: new V3() }, uLift = { value: 0 }, uRefl = { value: null }, uRVP = { value: new THREE.Matrix4() }, uKey = { value: new V3() };
+const baubles = [[1.34, .24, .62, 0xb20f1c, .18, .9], [1.78, .17, .16, 0xffb648, .12, 1], [-1.42, .20, .72, 0xd8dde6, .10, 1]];
+const wirePts = [[-3.6, 0, -.9], [-2.7, .02, -.2], [-2.05, .02, -.55], [-1.62, .02, .12], [-1.05, .02, .92], [-.38, .02, 1.17], [.35, .02, 1.09], [.86, .02, 1.22], [1.45, .02, 1.05], [2.0, .02, .82], [2.5, .02, .25], [3.3, 0, .3], [4.2, 0, -.4]];
+const wire = new THREE.CatmullRomCurve3(wirePts.map(p => new V3(p[0], TABLE + .016 + p[1] * .3, p[2])));
+const tableBulbs = []; for (let i = 0; i < 16; i++) { const p = wire.getPointAt((i + .6) / 16.4); p.y = TABLE + .040; tableBulbs.push({ p, c: col('#ffa94a'), k: 1.25, s: 1 }); }
+const tableMat = new THREE.MeshLambertMaterial({ map: woodTable, transparent: true });
+tableMat.onBeforeCompile = s => {
+  Object.assign(s.uniforms, { uG, uLift, tRefl: uRefl, uRVP, uKey,
+    uBall: { value: baubles.map(b => new THREE.Vector4(b[0], TABLE + b[1], b[2], b[1])) }, uBulb: { value: tableBulbs.map(b => b.p) } });
+  s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvWP=(modelMatrix*vec4(position,1.)).xyz;');
+  s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
+    varying vec3 vWP;uniform vec3 uG,uKey;uniform float uLift;uniform sampler2D tRefl;uniform mat4 uRVP;uniform vec4 uBall[${baubles.length}];uniform vec3 uBulb[${tableBulbs.length}];${GLSL_NOISE}`)
+    .replace('#include <map_fragment>', `
+      float focus=length((vWP.xz-vec2(0.,.35))*vec2(.55,1.)); float dof=smoothstep(1.1,5.2,focus);
+      vec4 wd=texture2D(map,vMapUv,dof*4.5); diffuseColor.rgb*=wd.rgb*1.7;`)
+    .replace('#include <opaque_fragment>', `
+      // contact shade
+      float gd=length(vWP.xz-uG.xz); float near=exp(-uLift*5.);
+      float ao=mix(1.,mix(.10,1.,smoothstep(.90,1.55,gd)),near); ao*=mix(1.,.30,smoothstep(.985,.93,gd)*near);
+      for(int i=0;i<${baubles.length};i++){vec3 q=uBall[i].xyz-vWP;float l2=dot(q,q);ao*=1.-clamp(q.y*uBall[i].w*uBall[i].w/(l2*sqrt(l2)),0.,.94);}
+      outgoingLight+=wd.rgb*vec3(.19,.135,.115); outgoingLight*=ao;
+      // light focused through the water-filled ball
+      vec2 cs=uG.xz-uKey.xz/uKey.y*(uG.y-(${TABLE.toFixed(2)})); vec2 cq=vWP.xz-cs; vec2 cd=normalize(-uKey.xz);
+      vec2 ce=vec2(dot(cq,cd)*.72,dot(cq,vec2(-cd.y,cd.x))); float cr=length(ce);
+      float caus=exp(-pow(length(ce-vec2(.28,0.))*3.1,2.))*1.5+.55*exp(-pow((cr-.62)*9.,2.))*smoothstep(-.5,.7,ce.x);
+      outgoingLight*=mix(1.,.62,smoothstep(1.,.75,cr)); outgoingLight+=wd.rgb*vec3(1.,.72,.42)*caus*1.15*(.35+.65*ao);
+      // fairy lights pooling on the wood
+      for(int i=0;i<${tableBulbs.length};i++){vec3 q=uBulb[i]-vWP;float d2=dot(q,q);outgoingLight+=wd.rgb*vec3(1.,.55,.2)*.020/(d2+.012)*exp(-d2*3.);}
+      // blurred planar reflection
+      vec4 rc=uRVP*vec4(vWP,1.);vec2 ru=rc.xy/rc.w*.5+.5;
+      float spread=mix(.0035,.020,smoothstep(.9,2.6,gd))+.02*dof; vec3 rf=vec3(0.);float jt=h21(gl_FragCoord.xy)*6.283;
+      for(int i=0;i<10;i++){float a=float(i)*2.4+jt*.35,r=sqrt((float(i)+.5)/10.);rf+=min(textureLod(tRefl,ru+vec2(cos(a)*.55,sin(a)*1.5)*r*spread+(wd.r-.12)*vec2(.0,.02),1.+3.5*smoothstep(.9,3.,gd)).rgb,vec3(4.));}
+      rf/=10.; float nv=max(dot(normal,normalize(vViewPosition)),0.);
+      outgoingLight+=rf*(.055+.62*pow(1.-nv,4.))*(.7+1.6*wd.g)*mix(1.,.6,near*smoothstep(1.02,.95,gd));
+      diffuseColor.a=1.-smoothstep(3.2,7.5,-vWP.z)*smoothstep(-.5,2.,-vWP.z);
+      #include <opaque_fragment>`);
+};
+const tableG = new THREE.PlaneGeometry(36, 18); { const u = tableG.attributes.uv; for (let i = 0; i < u.count; i++) u.setXY(i, u.getX(i) * 4 + .13, u.getY(i) * 4 + .04); }
+const table = new THREE.Mesh(tableG, tableMat); table.rotation.x = -Math.PI / 2; table.position.set(0, TABLE, 0); table.receiveShadow = true; table.renderOrder = -5; scene.add(table);
+
+const pivot = new THREE.Group(), globe = new THREE.Group(); pivot.add(globe); globe.position.y = -TABLE; pivot.position.y = TABLE; scene.add(pivot);
+const pickables = [];
+{
+  const lathe = (pts, mat, n = 160) => { const m = new THREE.Mesh(new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(...p)), n), mat); m.rotation.y = Math.PI; m.castShadow = m.receiveShadow = true; globe.add(m); return m; };
+  const curve = (pts, n = 24) => { const o = []; for (let i = 0; i < pts.length - 1; i++) { const [a, b] = [pts[i], pts[i + 1]]; // b[2] = bulge
+    const k = b[2] || 0, nx = b[1] - a[1], ny = -(b[0] - a[0]); for (let j = i ? 1 : 0; j <= n; j++) { const t = j / n, s = k * 4 * t * (1 - t); o.push([lerp(a[0], b[0], t) - nx * s, lerp(a[1], b[1], t) - ny * s]); } } return o; };
+  const wood = new THREE.MeshPhysicalMaterial({ map: woodBase, roughness: .42, clearcoat: 1, clearcoatRoughness: .10, envMapIntensity: 1.15 });
+  const gold = new THREE.MeshStandardMaterial({ color: 0xe3a548, metalness: 1, roughness: .20, envMapIntensity: 1.5 });
+  // from the bottom of the plinth up to the glass seat
+  pickables.push(lathe(curve([[.0, -1.299], [.965, -1.299], [.985, -1.275, .25], [.985, -1.205], [.955, -1.175, .25], [.915, -1.165]]), wood));
+  pickables.push(lathe(curve([[.885, -1.142], [.868, -1.10, -.10], [.842, -.895], [.825, -.868, .2]]), wood));
+  pickables.push(lathe(curve([[.80, -.845], [.765, -.800, -.28], [.765, -.775], [.79, -.745, .3], [.775, -.715, .3], [.70, -.705], [.66, -.72]]), wood));
+  lathe(curve([[.90, -1.166], [.925, -1.152, .5], [.895, -1.140, .5], [.87, -1.139]]), gold);
+  lathe(curve([[.81, -.870], [.838, -.857, .5], [.812, -.844, .5], [.79, -.842]]), gold);
+  lathe(curve([[.735, -.712], [.752, -.690, .4], [.728, -.668, .4], [.700, -.676, .2]]), gold);
+  // brass plate
+  const pc = document.createElement('canvas'), bc = document.createElement('canvas'); pc.width = bc.width = 1024; pc.height = bc.height = 300;
+  const draw = (x, bump) => { x.fillStyle = bump ? '#808080' : '#f0c06a'; x.fillRect(0, 0, 1024, 300);
+    if (!bump) for (let i = 0; i < 700; i++) { x.fillStyle = `rgba(${rnd() < .5 ? '255,235,180' : '90,50,10'},.05)`; x.fillRect(0, rnd() * 300, 1024, rr(.5, 1.6)); }
+    const ink = bump ? '#101010' : '#3a1f08'; x.strokeStyle = ink; x.lineWidth = 5; x.strokeRect(26, 26, 972, 248); x.lineWidth = 2; x.strokeRect(38, 38, 948, 224);
+    x.fillStyle = ink; x.textAlign = 'center'; x.textBaseline = 'middle'; x.font = 'italic 700 134px "Snell Roundhand","Apple Chancery","Segoe Script","Brush Script MT",Georgia,serif'; x.fillText('Let it Snow', 512, 152);
+    for (const a of [78, 946]) for (let k = 0; k < 3; k++) { x.save(); x.translate(a, 150); x.rotate(k * Math.PI / 3); x.lineWidth = 6; x.beginPath(); x.moveTo(0, -30); x.lineTo(0, 30); for (const s of [-1, 1]) { x.moveTo(-9, s * 26); x.lineTo(0, s * 16); x.lineTo(9, s * 26); } x.stroke(); x.restore(); } };
+  draw(pc.getContext('2d'), false); draw(bc.getContext('2d'), true);
+  const pt = new THREE.CanvasTexture(pc), bt = new THREE.CanvasTexture(bc); pt.colorSpace = THREE.SRGBColorSpace; pt.anisotropy = bt.anisotropy = 16;
+  const plate = new THREE.Mesh(new THREE.CylinderGeometry(.8585, .8745, .150, 60, 1, true, -.31, .62), new THREE.MeshStandardMaterial({ map: pt, bumpMap: bt, bumpScale: 2.2, metalness: 1, roughness: .32, envMapIntensity: 1.7, emissive: 0x8a5a24, emissiveMap: pt, emissiveIntensity: .55 }));
+  plate.position.y = -1.005; globe.add(plate);
+}
+
+{ // pine sprigs, baubles, berries, fairy-light wire
+  const nd = new Needles(), c = new THREE.Color(), twigs = new Batch(gCyl, matLog), berries = new Batch(gSph, new THREE.MeshPhysicalMaterial({ roughness: .25, clearcoat: 1, clearcoatRoughness: .1 }));
+  const sprig = (x, z, an, L, lift) => { const dir = new V3(Math.cos(an), 0, Math.sin(an)), side = new V3(-dir.z, 0, dir.x), P = s => new V3(x + dir.x * L * s + side.x * .06 * Math.sin(s * 2.6), TABLE + .035 + lift * Math.sin(s * Math.PI * .8), z + dir.z * L * s + side.z * .06 * Math.sin(s * 2.6));
+    const cc = () => c.setHSL(.36 + rr(-.03, .035), rr(.40, .55), rr(.12, .30)); const N = 12;
+    const seg = (a, b, r) => { const d = b.clone().sub(a), l = d.length(); _q.setFromUnitVectors(UP, d.normalize()); twigs.add(new THREE.Matrix4().compose(a.clone().lerp(b, .5), _q, new V3(r, l, r)), 0x6a452a); };
+    for (let k = 0; k < N; k++) { const a = P(k / N), b = P((k + 1) / N); seg(a, b, .009 * (1.2 - k / N)); nd.twig(a, b, .10, .0052, .0045, cc);
+      if (k > 0 && k < N - 1) for (const s of [-1, 1]) { const l = L * .42 * (1.05 - k / N) * rr(.8, 1.15), e = a.clone().addScaledVector(dir, l * .75).addScaledVector(side, s * l * .65); e.y = Math.max(TABLE + .03, e.y + rr(-.02, .05)); seg(a, e, .005); nd.twig(a, e, .088, .005, .0052, cc); } } };
+  sprig(1.02, .48, .62, .95, .10); sprig(1.12, .10, -.05, 1.15, .13); sprig(1.0, -.35, -.55, 1.0, .12);
+  sprig(-1.05, .42, 2.62, .95, .09); sprig(-1.12, .02, 3.3, 1.15, .13); sprig(-.98, -.42, 3.85, .95, .12);
+  for (const [x, z, r] of [[1.12, .82, .045], [1.21, .90, .040], [1.10, .93, .042], [-1.18, .42, .045], [-1.27, .36, .040], [-1.24, .49, .043], [1.62, .55, .040], [-1.70, .5, .042]]) berries.add(T(x, TABLE + r + .012, z, 0, 0, 0, r, r, r), 0xb00d14);
+  nd.build(scene); twigs.build(scene); berries.build(scene);
+  for (const [x, r, z, c, ro, me] of baubles) { const m = new THREE.Mesh(new THREE.SphereGeometry(r, 64, 48), new THREE.MeshPhysicalMaterial({ color: c, roughness: ro, metalness: me, clearcoat: 1, clearcoatRoughness: .04, envMapIntensity: 1.25 })); m.position.set(x, TABLE + r, z); m.castShadow = true; scene.add(m);
+    const g = new THREE.Group(), gm = new THREE.MeshStandardMaterial({ color: 0xe0a94c, metalness: 1, roughness: .25 }); const cap = new THREE.Mesh(new THREE.CylinderGeometry(r * .19, r * .21, r * .2, 20), gm); cap.position.y = r * 1.05; const ring = new THREE.Mesh(new THREE.TorusGeometry(r * .11, r * .022, 8, 24), gm); ring.position.y = r * 1.24; g.add(cap, ring); g.rotation.set(.5, 0, x > 0 ? -.75 : .7); m.add(g); }
+  const wm = new THREE.Mesh(new THREE.TubeGeometry(wire, 260, .0085, 6), new THREE.MeshStandardMaterial({ color: 0x14241a, roughness: .5 })); wm.castShadow = true; scene.add(wm);
+  addBulbs(scene, tableBulbs, .024, resMain, .30, .34);
+}
+
+const key = new THREE.SpotLight(0xffcf9a, 190, 0, .42, .85, 2); key.position.set(3.6, 5.2, 3.4); key.target.position.set(0, -.8, 0); key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048); key.shadow.camera.near = 3; key.shadow.camera.far = 12; key.shadow.bias = -.0004; key.shadow.normalBias = .01; key.shadow.autoUpdate = false; scene.add(key, key.target);
+uKey.value.copy(key.position).sub(key.target.position).normalize();
+const rim = new THREE.DirectionalLight(0x7ea4ff, .9); rim.position.set(-4, 2.6, -2.5); scene.add(rim);
+
+/* ───────────────────────── environment capture ───────────────────────── */
+const capture = (n) => { const rt = new THREE.WebGLCubeRenderTarget(n, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter }); const c = new THREE.CubeCamera(.1, 100, rt); c.position.set(0, .05, 0); scene.add(c);
+  pivot.visible = false; uRef.value = 1; time.value = 3; c.update(renderer, scene); pivot.visible = true; uRef.value = 0; scene.remove(c); return rt; };
+uRefl.value = new THREE.DataTexture(new Uint8Array(4), 1, 1); uRefl.value.needsUpdate = true;
+const envCube = capture(1024), envSmall = capture(512);
+const pm = new THREE.PMREMGenerator(renderer), env = pm.fromCubemap(envSmall.texture).texture;
+scene.environment = env; scene.environmentIntensity = .75; for (const m of [matShiny, ice.mat, starMat]) m.envMap = env;
+
+/* ───────────────────────── the glass ─────────────────────────
+   A solid ball of water behind a thin shell. For every pixel the view ray is bent (Snell),
+   the little world is looked up where the bent ray crosses the middle of the globe, and the
+   room is looked up along the ray that leaves the far side – so it appears upside down,
+   exactly like in a real snow globe. Five wavelengths give the colour fringe at the rim. */
+const rtIn = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 4 });
+const uVP = { value: new THREE.Matrix4() }, uC = { value: new V3() };
+const glass = new THREE.Mesh(new THREE.SphereGeometry(1, 160, 120), new THREE.ShaderMaterial({
+  uniforms: { uCube: { value: envCube.texture }, uIn: { value: rtIn.texture }, uVP, uC, uUp: { value: new V3(0, 1, 0) } },
+  vertexShader: `varying vec3 vW;void main(){vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;gl_Position=projectionMatrix*viewMatrix*w;}`,
+  fragmentShader: `varying vec3 vW;uniform samplerCube uCube;uniform sampler2D uIn;uniform mat4 uVP;uniform vec3 uC,uUp;
+  vec3 envL(vec3 d,float l){return textureLod(uCube,d,l).rgb;}
+  void main(){
+    vec3 N=normalize(vW-uC),V=normalize(vW-cameraPosition),ax=normalize(uC-cameraPosition);
+    float c=clamp(-dot(V,N),0.,1.); vec3 col=vec3(0.),ws=vec3(0.); float a0=0.;
+    vec3 T,Q;
+    for(int i=0;i<5;i++){
+      float f=float(i)/4.,ior=mix(1.326,1.342,f);
+      vec3 w=vec3(max(0.,1.-2.1*f),max(0.,1.-abs(f-.5)*2.3),max(0.,2.1*f-1.1))+.001;
+      T=refract(V,N,1./ior); Q=vW-2.*dot(T,vW-uC)*T;
+      vec3 P=vW+T*max(dot(uC-vW,ax)/dot(T,ax),0.);
+      vec4 k=uVP*vec4(P,1.); vec4 s=texture2D(uIn,k.xy/k.w*.5+.5);
+      vec3 o=refract(T,-(Q-uC),ior); if(dot(o,o)<.5)o=reflect(T,-(Q-uC));
+      float ch=length(Q-vW)*.5;
+      vec3 bg=min(envL(o,2.2),vec3(3.))*.62;
+      float h=dot(P-uC,uUp);
+      vec3 haze=mix(vec3(.050,.052,.085),vec3(.012,.026,.070),smoothstep(-.35,.75,h));
+      bg=mix(bg,haze,.62*ch);
+      col+=w*(bg*(1.-s.a)+s.rgb); ws+=w;
+    }
+    col/=ws;
+    float rimv=pow(1.-c,3.2);
+    col*=mix(vec3(1.),vec3(.62,.74,.80),rimv);
+    col+=vec3(.95,.50,.20)*.050*pow(1.-c,2.)*smoothstep(.35,-.6,dot(N,uUp));        // snow light caught in the shell
+    // reflections: outer shell, inner wall (slightly smaller, dimmer copy) and the far wall seen through the water
+    float F=.040+.96*pow(1.-c,5.);
+    vec3 R=reflect(V,N); vec3 rf=min(envL(R,0.),vec3(16.));
+    vec3 N2=normalize(N+.055*(N-(-V)*c)); vec3 R2=reflect(V,N2);
+    vec3 r2=min(envL(R2,.8),vec3(12.));
+    vec3 B=reflect(T,-(Q-uC)); vec3 Q2=Q-2.*dot(B,Q-uC)*B; vec3 o2=refract(B,-(Q2-uC),1.334); if(dot(o2,o2)<.5)o2=B;
+    vec3 r3=min(envL(o2,1.6),vec3(12.));
+    col=col*(1.-F)+rf*F*1.08+r2*.010*c+r3*.007*(1.-F);
+    gl_FragColor=vec4(col,1.);
+  }` }));
+globe.add(glass); pickables.push(glass);
+
+/* ───────────────────────── snowfall ───────────────────────── */
+const NF = 7000, RF = .955;
+const fp = new Float32Array(NF * 3), fv = new Float32Array(NF * 3), fs = new Float32Array(NF), fa = new Float32Array(NF), fg = new Float32Array(NF), ft = new Float32Array(NF), fr_ = new Uint8Array(NF), fw = new Float32Array(NF);
+const HG = 180, hgrid = new Float32Array(HG * HG); // height of everything flakes can land on
+for (let j = 0; j < HG; j++) for (let i = 0; i < HG; i++) { const x = (i / (HG - 1) * 2 - 1), z = (j / (HG - 1) * 2 - 1); let h = ground(x, z);
+  const lx = (x - HX) * DZ - (z - HZ) * DX, lz = (x - HX) * DX + (z - HZ) * DZ; if (Math.abs(lx) < EAVX && Math.abs(lz) < D / 2 + .05) h = Math.max(h, HY + RIDGE - Math.abs(lx) / EAVX * (RIDGE - EAVY) + .045); hgrid[j * HG + i] = h; }
+const hAt = (x, z) => { const i = clamp((x + 1) * .5 * (HG - 1), 0, HG - 1.001), j = clamp((z + 1) * .5 * (HG - 1), 0, HG - 1.001), a = i | 0, b = j | 0, u = i - a, v = j - b, k = b * HG + a;
+  return (hgrid[k] * (1 - u) + hgrid[k + 1] * u) * (1 - v) + (hgrid[k + HG] * (1 - u) + hgrid[k + HG + 1] * u) * v; };
+const spawnTop = (i, anyY) => { const r = .90 * Math.sqrt(rnd()), a = rnd() * TAU, x = Math.cos(a) * r, z = Math.sin(a) * r, top = Math.sqrt(RF * RF - r * r) - .02, lo = hAt(x, z) + .02;
+  fp[i * 3] = x; fp[i * 3 + 2] = z; fp[i * 3 + 1] = anyY ? lerp(lo, top, rnd()) : lerp(Math.max(lo, .45), top, rnd()); fv[i * 3] = fv[i * 3 + 1] = fv[i * 3 + 2] = 0; fr_[i] = 0; fa[i] = 0; };
+for (let i = 0; i < NF; i++) { fs[i] = .0070 + .0125 * Math.pow(rnd(), 2.2); fg[i] = rnd(); fw[i] = lerp(.075, .15, (fs[i] - .0070) / .0125) * rr(.8, 1.2); spawnTop(i, true); }
+const fgeo = new THREE.BufferGeometry(); const aPos = new THREE.BufferAttribute(fp, 3).setUsage(THREE.DynamicDrawUsage), aAl = new THREE.BufferAttribute(fa, 1).setUsage(THREE.DynamicDrawUsage);
+fgeo.setAttribute('position', aPos); fgeo.setAttribute('aA', aAl); fgeo.setAttribute('aS', new THREE.BufferAttribute(fs, 1)); fgeo.setAttribute('aG', new THREE.BufferAttribute(fg, 1));
+const warmPts = [new V3().setFromMatrixPosition(mul(HM, T(0, .12, D / 2 + .08))), new V3().setFromMatrixPosition(mul(HM, T(-W / 2 - .08, .12, 0))), new V3(TX, GY + .30, TZ), new V3(-.50, -.10, .37), new V3(TX, GY + TREE_H + .08, TZ)];
+const flakes = new THREE.Points(fgeo, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  uniforms: { uRes: resIn, uT: time, uL: { value: warmPts }, uLC: { value: [new V3(1, .55, .22), new V3(1, .55, .22).multiplyScalar(.7), new V3(1, .62, .34).multiplyScalar(1.1), new V3(1, .58, .24).multiplyScalar(.8), new V3(1, .74, .4).multiplyScalar(.8)] } },
+  vertexShader: `attribute float aA,aS,aG;uniform float uRes,uT;uniform vec3 uL[5],uLC[5];varying vec3 vC;varying float vA,vG,vR;
+  void main(){vec4 mv=modelViewMatrix*vec4(position,1.);gl_Position=projectionMatrix*mv;gl_PointSize=max(1.6,aS*projectionMatrix[1][1]*uRes*.5/-mv.z*1.12);
+    vec3 l=vec3(.52,.62,.84)*(.80+.30*position.y);for(int i=0;i<5;i++){vec3 d=uL[i]-position;l+=uLC[i]*.030/(dot(d,d)+.028);}
+    float tw=pow(.5+.5*sin(uT*(2.+aG*5.)+aG*900.+position.x*30.+position.y*24.),18.);
+    vC=l+(aG>.80?vec3(2.6,2.7,3.)*tw:vec3(0.));vA=aA;vG=aG*6.283;vR=aG;}`,
+  fragmentShader: `varying vec3 vC;varying float vA,vG,vR;void main(){vec2 p=gl_PointCoord*2.-1.;float r=length(p),t=atan(p.y,p.x)+vG;
+    float e=.80+.13*cos(t*6.)+.06*cos(t*3.+vG*3.);float a=smoothstep(e,e-.42,r)*vA*.94;if(a<.004)discard;
+    vec3 c=vC*(.86+.26*(-p.y*.5+.5));gl_FragColor=vec4(c*a,a);}` }));
+flakes.frustumCulled = false; flakes.renderOrder = 6; inside.add(flakes);
+
+const snow = { E: .55, swirl: .9, dir: 1, air: NF };
+const gDir = new V3(), aLoc = new V3(), qInv = new THREE.Quaternion();
+function stepSnow(dt, t, acc) {
+  snow.E *= Math.exp(-dt / 3.3); snow.swirl *= Math.exp(-dt / 4.2);
+  qInv.setFromRotationMatrix(globe.matrixWorld).invert(); gDir.set(0, -1, 0).applyQuaternion(qInv); aLoc.copy(acc).applyQuaternion(qInv).multiplyScalar(-dt * .12);
+  const E = snow.E, A = .014 + .30 * E, B = .012 + .46 * E, sw = snow.swirl, lift = .30 * E, calm = E < .045, kv = 1 - Math.exp(-dt * 7);
+  const target = 1050; let air = 0, quota = Math.ceil(dt * 170);
+  for (let i = 0; i < NF; i++) {
+    const k = i * 3; let x = fp[k], y = fp[k + 1], z = fp[k + 2];
+    if (fr_[i]) { // resting
+      if (E > .06 + fg[i] * .22 || aLoc.lengthSq() > .0009) { fr_[i] = 0; fv[k + 1] = .1 * rnd(); }
+      else { ft[i] -= dt; fa[i] = Math.max(0, fa[i] - dt * .25); if (snow.air < target && ft[i] < 0 && quota > 0) { quota--; spawnTop(i, false); } continue; }
+    }
+    air++; fa[i] = Math.min(1, fa[i] + dt * 1.6);
+    // large eddies shared by neighbours + a private eddy per flake (keeps the cloud evenly mixed)
+    const s1 = 3.3, a1 = t * .55, ph = fg[i] * 251.3, q1 = ph + t * (1.1 + fg[i] * 1.7), q2 = ph * 1.7 - t * (.9 + fg[i] * 1.3);
+    let ux = A * (Math.sin(s1 * z + a1) + Math.cos(s1 * 1.13 * y - a1 * .8)) + B * (Math.sin(3.9 * z + q1) + Math.cos(4.3 * y + q2));
+    let uy = A * (Math.sin(s1 * x - a1 * .7) + Math.cos(s1 * 1.07 * z + a1)) + B * (Math.sin(4.1 * x + q2) + Math.cos(3.7 * z - q1));
+    let uz = A * (Math.sin(s1 * y + a1 * .9) + Math.cos(s1 * .94 * x - a1)) + B * (Math.sin(4.4 * y - q2) + Math.cos(3.8 * x + q1));
+    const rr2 = x * x + y * y + z * z, wall = smooth(.55, .90, rr2); // water cannot flow through the glass
+    if (wall > 0) { const o = (ux * x + uy * y + uz * z) / rr2, w2 = o > 0 ? o * wall : 0, inn = E * .75 * wall * wall; ux -= x * (w2 + inn); uy -= y * (w2 + inn); uz -= z * (w2 + inn); }
+    const r2 = x * x + z * z, pr = Math.max(0, 1.12 - r2) * 1.25;
+    ux += -sw * z * pr + x * y * lift * 1.5; uz += sw * x * pr + z * y * lift * 1.5; uy += lift * 1.5 * (1 - 2 * r2 - y * y);
+    const hg = y - hAt(x, z); if (E > .05 && hg < .34) uy += E * .85 * (1 - hg / .34) * (.35 + fg[i]); uy += E * .07; // stirred water picks the snow back up
+    const w = fw[i] * (1 - .55 * E); ux += gDir.x * w; uy += gDir.y * w; uz += gDir.z * w;
+    let vx = fv[k] + (ux - fv[k]) * kv + aLoc.x * (.6 + fg[i]), vy = fv[k + 1] + (uy - fv[k + 1]) * kv + aLoc.y * (.6 + fg[i]), vz = fv[k + 2] + (uz - fv[k + 2]) * kv + aLoc.z * (.6 + fg[i]);
+    const ox = x, oz = z; x += vx * dt; y += vy * dt; z += vz * dt;
+    const R = Math.hypot(x, y, z); if (R > RF) { const n = RF / R, d = (x * vx + y * vy + z * vz) / (R * R); x *= n; y *= n; z *= n; if (d > 0) { vx -= x * d; vy -= y * d; vz -= z * d; } }
+    let h = hAt(x, z);
+    if (y < h) { if (h - y > .05 && y > hAt(ox, oz) - .01) { x = ox; z = oz; vx *= -.3; vz *= -.3; h = hAt(x, z); }
+      if (y < h) { y = h; if (calm || vy < .02 && E < .06 + fg[i] * .22) { fr_[i] = 1; ft[i] = rr(.5, 9); vx = vy = vz = 0; } else { vx *= .8; vz *= .8; vy = Math.max(vy, E * .5 * rnd()); } } }
+    fp[k] = x; fp[k + 1] = y; fp[k + 2] = z; fv[k] = vx; fv[k + 1] = vy; fv[k + 2] = vz;
+  }
+  snow.air = air; aPos.needsUpdate = true; aAl.needsUpdate = true;
+}
+
+/* ───────────────────────── dragging: spring physics for the whole globe ───────────────────────── */
+const G = { p: new V3(), v: new V3(), t: new V3(), rx: 0, rz: 0, vrx: 0, vrz: 0, yaw: 0, vyaw: 0, held: false, acc: new V3() };
+const orbit = { az: 0, el: .150, vaz: 0, vel: 0, held: false, px: 0, py: 0, sx: 0, sy: 0 };
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), dragPlane = new THREE.Plane(), grab = new V3(), hit = new V3(), camR = new V3(), camF = new V3();
+const setRay = e => { ndc.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); ray.setFromCamera(ndc, camera); };
+const overGlobe = e => { setRay(e); return ray.intersectObjects(pickables, false).length > 0; };
+const hint = document.getElementById('hint'); let last = null;
+canvas.addEventListener('pointerdown', e => {
+  if (last !== null) return; last = e.pointerId; canvas.setPointerCapture(e.pointerId);
+  if (overGlobe(e)) { G.held = true; dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(hit).clone(), uC.value); ray.ray.intersectPlane(dragPlane, grab); grab.sub(G.p); G.t.copy(G.p); hint.classList.remove('on'); hint.dataset.done = 1; }
+  else { orbit.held = true; orbit.px = e.clientX; orbit.py = e.clientY; }
+  canvas.style.cursor = 'grabbing';
+});
+canvas.addEventListener('pointermove', e => {
+  orbit.sx = e.clientX / innerWidth - .5; orbit.sy = e.clientY / innerHeight - .5;
+  if (G.held && e.pointerId === last) { setRay(e); if (ray.ray.intersectPlane(dragPlane, hit)) G.t.copy(hit).sub(grab); }
+  else if (orbit.held && e.pointerId === last) { orbit.vaz = -(e.clientX - orbit.px) * .22; orbit.vel = (e.clientY - orbit.py) * .16; orbit.az += -(e.clientX - orbit.px) * .0042; orbit.el += (e.clientY - orbit.py) * .003; orbit.px = e.clientX; orbit.py = e.clientY; }
+  else canvas.style.cursor = overGlobe(e) ? 'grab' : 'default';
+});
+const release = e => { if (e.pointerId !== last) return; last = null; G.held = orbit.held = false; canvas.style.cursor = 'default'; };
+canvas.addEventListener('pointerup', release); canvas.addEventListener('pointercancel', release);
+
+const soft = (x, m) => m * Math.tanh(x / m), tgt = new V3(), v0 = new V3();
+function stepGlobe(dt) {
+  v0.copy(G.v); camera.getWorldDirection(camF); camR.set(-camF.z, 0, camF.x).normalize();
+  if (G.held) { const sx = G.t.dot(camR); tgt.copy(camR).multiplyScalar(soft(sx, 1.0)); tgt.y = Math.max(0, soft(G.t.y, .55)) + .10 + .42 * Math.abs(soft(sx, 1.0)); }
+  else tgt.set(0, Math.min(.16, Math.hypot(G.p.x, G.p.z) * .55), 0);
+  const k = G.held ? 260 : 95, c = G.held ? 21 : 13;
+  G.v.x += ((tgt.x - G.p.x) * k - G.v.x * c) * dt; G.v.y += ((tgt.y - G.p.y) * k - G.v.y * c) * dt; G.v.z += ((tgt.z - G.p.z) * k - G.v.z * c) * dt;
+  G.p.addScaledVector(G.v, dt); if (G.p.y < 0) { G.p.y = 0; if (G.v.y < -.25) { G.vrz += G.v.y * .22 * Math.sign(G.rz || 1); G.v.y *= -.22; } else G.v.y = 0; }
+  G.acc.addScaledVector(v0.sub(G.v), -1); // accumulated velocity change this frame
+  const side = G.v.dot(camR), off = G.p.dot(camR);
+  const tz = clamp(-side * .085 - off * .20, -.48, .48), tx = clamp(G.v.y * .055 + G.p.y * .16, -.10, .34), kt = 150, ct = G.held ? 13 : 7.5;
+  G.vrz += ((tz - G.rz) * kt - G.vrz * ct) * dt; G.vrx += ((tx - G.rx) * kt - G.vrx * ct) * dt; G.rz += G.vrz * dt; G.rx += G.vrx * dt;
+  G.vyaw += (side * 1.6 * (G.held ? 1 : 0) - G.yaw * 5 - G.vyaw * 2.6) * dt; G.yaw += G.vyaw * dt;
+}
+const qa = new THREE.Quaternion(), qb = new THREE.Quaternion();
+function placeGlobe() {
+  const tilt = Math.hypot(G.rx, G.rz), lift = Math.max(0, .97 * Math.sin(Math.min(tilt, 1.2)) - G.p.y * .9);
+  pivot.position.set(G.p.x, TABLE + G.p.y + lift, G.p.z); camera.getWorldDirection(camF); camR.set(-camF.z, 0, camF.x).normalize();
+  pivot.quaternion.setFromAxisAngle(camF.set(-camR.z, 0, camR.x).normalize(), G.rz).multiply(qa.setFromAxisAngle(camR, G.rx)).multiply(qb.setFromAxisAngle(UP, G.yaw * .55));
+  pivot.updateMatrixWorld(true); uC.value.setFromMatrixPosition(globe.matrixWorld); glass.material.uniforms.uUp.value.set(0, 1, 0).transformDirection(globe.matrixWorld);
+  uG.value.set(pivot.position.x, uC.value.y, pivot.position.z); uLift.value = pivot.position.y - TABLE;
+}
+
+/* ───────────────────────── output ───────────────────────── */
+const rtMain = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 2 });
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, depthBuffer: false }));
+composer.addPass(new TexturePass(rtMain.texture));
+const bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), .34, .72, 1.0); composer.addPass(bloom);
+const finish = new ShaderPass(new THREE.ShaderMaterial({ uniforms: { tDiffuse: { value: null }, uT: time, uFade: { value: 0 } },
+  vertexShader: `varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,
+  fragmentShader: `uniform sampler2D tDiffuse;uniform float uT,uFade;varying vec2 vUv;${GLSL_NOISE}
+  void main(){vec2 q=vUv-.5;float r=dot(q,q);vec2 o=q*r*.006;
+    vec3 c=vec3(texture2D(tDiffuse,vUv-o).r,texture2D(tDiffuse,vUv).g,texture2D(tDiffuse,vUv+o).b);
+    c*=1.18*mix(1.,.34,smoothstep(.10,.52,r)); c*=uFade; gl_FragColor=vec4(c,1.);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    gl_FragColor.rgb+=(h21(gl_FragCoord.xy+fract(uT*7.3)*91.)-.5)*.016;}` }));
+composer.addPass(finish);
+const rtRefl = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+uRefl.value = rtRefl.texture;
+
+let quality = Math.min(devicePixelRatio || 1, 2, Math.max(1, Math.sqrt(3.2e6 / (innerWidth * innerHeight)))), dist = 7;
+function resize() {
+  const w = innerWidth, h = innerHeight; renderer.setPixelRatio(quality); renderer.setSize(w, h, false); composer.setPixelRatio(quality); composer.setSize(w, h); rtMain.setSize(Math.floor(w * quality), Math.floor(h * quality)); bloom.setSize(w * quality / 2, h * quality / 2);
+  camera.aspect = w / h; dist = 6.95 * Math.max(1, .92 / camera.aspect); camera.updateProjectionMatrix();
+  resMain.value = h * quality; rtRefl.setSize(Math.ceil(w * quality * .38), Math.ceil(h * quality * .38));
+  const px = 2.3 / (2 * dist * Math.tan(camera.fov * Math.PI / 360)) * h * quality; const n = Math.round(clamp(px * 1.3, 512, 2048)); rtIn.setSize(n, n); resIn.value = n;
+}
+addEventListener('resize', resize); resize();
+
+const innerCam = new THREE.PerspectiveCamera(), mirror = new THREE.PerspectiveCamera(), crop = new THREE.Matrix4(), inv = new THREE.Matrix4(), look = new V3(), ctr = new V3();
+function placeCamera(t, dt) {
+  if (!orbit.held) { orbit.az += orbit.vaz * dt; orbit.el += orbit.vel * dt; orbit.vaz *= Math.exp(-dt * 4); orbit.vel *= Math.exp(-dt * 4); }
+  orbit.az = clamp(orbit.az, -.75, .75); orbit.el = clamp(orbit.el, .045, .52);
+  const az = orbit.az + Math.sin(t * .17) * .075, el = orbit.el + Math.sin(t * .13 + 1) * .012; look.set(0, -.25, 0);
+  camera.position.set(Math.sin(az) * Math.cos(el) * dist, look.y + Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist); camera.lookAt(look); camera.updateMatrixWorld();
+}
+let odd = false;
+function render() {
+  // 1. the little world, cropped tightly around the ball
+  inv.copy(globe.matrixWorld).invert(); innerCam.matrix.multiplyMatrices(inv, camera.matrixWorld); innerCam.matrix.decompose(innerCam.position, innerCam.quaternion, innerCam.scale); innerCam.updateMatrixWorld();
+  ctr.copy(uC.value).applyMatrix4(camera.matrixWorldInverse); const d = -ctr.z, P = camera.projectionMatrix.elements, hy = 1.09 * P[5] / d * 1.02, hx = hy / camera.aspect, cx = P[0] * ctr.x / d, cy = P[5] * ctr.y / d;
+  crop.set(1 / hx, 0, 0, -cx / hx, 0, 1 / hy, 0, -cy / hy, 0, 0, 1, 0, 0, 0, 0, 1); innerCam.projectionMatrix.multiplyMatrices(crop, camera.projectionMatrix); innerCam.projectionMatrixInverse.copy(innerCam.projectionMatrix).invert();
+  uVP.value.multiplyMatrices(innerCam.projectionMatrix, camera.matrixWorldInverse);
+  renderer.setRenderTarget(rtIn); renderer.clear(); renderer.render(inside, innerCam);
+  // 2. what the polished table sees
+  mirror.copy(camera); mirror.position.y = 2 * TABLE - camera.position.y; mirror.up.set(0, 1, 0); mirror.lookAt(look.x, 2 * TABLE - look.y, look.z); mirror.updateMatrixWorld();
+  const moving = G.v.lengthSq() + G.vrx ** 2 + G.vrz ** 2 > 1e-6 || clock < 1; if (moving) key.shadow.needsUpdate = true;
+  if (moving || (odd = !odd)) { table.visible = false; resMain.value *= .38; renderer.setRenderTarget(rtRefl); renderer.clear(); renderer.render(scene, mirror); uRVP.value.multiplyMatrices(mirror.projectionMatrix, mirror.matrixWorldInverse); resMain.value /= .38; table.visible = true; }
+  // 3. the picture
+  renderer.setRenderTarget(rtMain); renderer.clear(); renderer.render(scene, camera); renderer.setRenderTarget(null); composer.render();
+}
+
+/* ───────────────────────── loop ───────────────────────── */
+let prev = performance.now(), clock = 0, slow = 0, frames = 0;
+setTimeout(() => { if (!hint.dataset.done) hint.classList.add('on'); }, 1800);
+renderer.setAnimationLoop(now => {
+  const raw = (now - prev) / 1000, dt = clamp(raw, .001, .04); prev = now; clock += dt; time.value = clock;
+  placeCamera(clock, dt);
+  G.acc.set(0, 0, 0); const n = Math.ceil(dt / .004); for (let i = 0; i < n; i++) stepGlobe(dt / n);
+  placeGlobe();
+  // motion of the globe becomes energy and spin in the water
+  const sp = G.v.length() + (Math.abs(G.vrx) + Math.abs(G.vrz)) * .22, ac = G.acc.length() / dt;
+  if (sp > .12) { snow.E = Math.min(1, snow.E + (sp * .42 + ac * .010) * dt); snow.swirl = clamp(snow.swirl + snow.dir * sp * 1.15 * dt, -2.3, 2.3); }
+  else if (snow.E < .05) snow.dir = Math.sign(G.v.dot(camR) || 1) || 1;
+  stepSnow(dt, clock, G.acc.divideScalar(dt)); finish.uniforms.uFade.value = smooth(0, 1.6, clock);
+  render();
+  // keep it fluid on slower machines
+  if (clock > 3 && ++frames > 30) { slow = lerp(slow || .016, Math.min(raw, .05), .04); if (slow > .0195 && quality > 1) { quality = Math.max(1, quality - .2); slow = .016; frames = 0; resize(); } }
+});
+</script>
+</body>
+</html>
