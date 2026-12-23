@@ -9,7 +9,12 @@ The four files from my YouTube video. Same prompt for both models, one attempt, 
 
 The time is how long each model worked.
 
-## How to run
+## Play in your browser
+
+- Snow globe: [Opus](https://omarali4321.github.io/opus-vs-astra/opus/snow-globe.html) · [Astra](https://omarali4321.github.io/opus-vs-astra/astra/snow-globe.html)
+- Snowball game: [Opus](https://omarali4321.github.io/opus-vs-astra/opus/snowball-game.html) · [Astra](https://omarali4321.github.io/opus-vs-astra/astra/snowball-game.html)
+
+## Or download
 
 1. Press **Code → Download ZIP** and unpack it.
 2. Double-click any of the four files. It opens in your browser.
