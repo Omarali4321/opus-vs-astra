@@ -14,10 +14,12 @@ The time is how long each model worked.
 - Snow globe: [Opus](https://omarali4321.github.io/opus-vs-astra/opus/snow-globe.html) · [Astra](https://omarali4321.github.io/opus-vs-astra/astra/snow-globe.html)
 - Snowball game: [Opus](https://omarali4321.github.io/opus-vs-astra/opus/snowball-game.html) · [Astra](https://omarali4321.github.io/opus-vs-astra/astra/snowball-game.html)
 
+On a phone, use [this copy of the Opus game](https://omarali4321.github.io/opus-vs-astra/opus/snowball-game-phone.html). The original needs a keyboard or a right click to duck, so after the video Claude added a DUCK button and touch hints to a separate copy. The other three files work on a phone as they are.
+
 ## Or download
 
 1. Press **Code → Download ZIP** and unpack it.
-2. Double-click any of the four files. It opens in your browser.
+2. Double-click any of the files. It opens in your browser.
 
 Both files from Opus need the internet, because they load three.js from a CDN. Both files from Astra also worked offline in my test.
 
